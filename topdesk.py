@@ -1,6 +1,5 @@
 
-from calendar import monthrange
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import requests
 import os
@@ -45,16 +44,8 @@ if not USERNAME or not APP_PASSWORD:
 
 INCIDENTS_URL = f"{BASE_URL}/tas/api/incidents"
 OPERATOR_GROUPS = ("N0 Command Center", "N1 Command Center")
-PAGE_SIZE = 100
+PAGE_SIZE = 1000
 OUTPUT_FILE = BASE_DIR / "topdesk_incidentes.json"
-
-
-def three_months_ago(reference: datetime) -> datetime:
-    month_index = reference.year * 12 + reference.month - 1 - 3
-    year, month_index = divmod(month_index, 12)
-    month = month_index + 1
-    day = min(reference.day, monthrange(year, month)[1])
-    return reference.replace(year=year, month=month, day=day)
 
 
 def fetch_all_pages(url, params=None):
@@ -119,18 +110,117 @@ def flatten_record(record, prefix="action"):
     return flattened
 
 
+def parse_datetime(value):
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def incident_fields(incidente):
+    creation_date = incidente.get("creationDate")
+    resolution_date = incidente.get("completedDate") or incidente.get("closedDate")
+    sla = incidente.get("sla") or {}
+    sla_target_date = sla.get("targetDate") or incidente.get("targetDate")
+    completed_in_sla = None
+
+    if incidente.get("completed") and resolution_date and sla_target_date:
+        completed_in_sla = (
+            parse_datetime(resolution_date) <= parse_datetime(sla_target_date)
+        )
+
+    escalation_status = incidente.get("escalationStatus")
+    if isinstance(escalation_status, bool):
+        escalated = escalation_status
+    elif isinstance(escalation_status, str):
+        escalated = escalation_status.strip().lower() not in {
+            "",
+            "false",
+            "no",
+            "nao",
+            "não",
+            "none",
+            "not escalated",
+            "not_escalated",
+        }
+    else:
+        escalated = bool(
+            escalation_status
+            or incidente.get("escalationOperator")
+            or incidente.get("escalationReason")
+        )
+
+    return {
+        "Data criação": (
+            parse_datetime(creation_date).date().isoformat()
+            if creation_date
+            else None
+        ),
+        "Numero do incidente": incidente.get("number"),
+        "Dia/hora da criação": creation_date,
+        "Data de resposta": incidente.get("responseDate"),
+        "Respondido": incidente.get("responded"),
+        "Data de resolução": resolution_date,
+        "Escalonado(a)": escalated,
+        "Status": incidente.get("status"),
+        "Data alvo do SLA": sla_target_date,
+        "Concluído dentro do prazo (segundo o contrato de serviço)?": (
+            completed_in_sla
+        ),
+        "Nivel de serviço SLA": sla.get("name"),
+        "Categoria": (incidente.get("category") or {}).get("name"),
+        "Subcategoria": (incidente.get("subcategory") or {}).get("name"),
+        "Tipo de incidente": (incidente.get("callType") or {}).get("name"),
+        "Breve descrição": incidente.get("briefDescription"),
+        "Serviço": (incidente.get("object") or {}).get("name"),
+        "Nome do solicitante": (incidente.get("caller") or {}).get(
+            "dynamicName"
+        ),
+    }
+
+
+def flatten_incidents(incidentes):
+    rows = []
+    for incidente in incidentes:
+        base_fields = incident_fields(incidente)
+        actions = incidente.get("actions")
+        if not isinstance(actions, list):
+            raise ValueError(
+                f"As ações do incidente {incidente.get('number')} "
+                "estão em formato inválido."
+            )
+
+        if actions:
+            rows.extend(
+                {**base_fields, **flatten_record(action)} for action in actions
+            )
+        else:
+            rows.append(base_fields)
+
+    fields = sorted({key for row in rows for key in row})
+    for row in rows:
+        for field in fields:
+            row.setdefault(field, None)
+
+    return rows
+
+
 try:
     incidentes = []
-    created_after = three_months_ago(datetime.now().astimezone()).isoformat(
-        timespec="milliseconds"
-    )
+    now = datetime.now().astimezone()
+    cutoff = now - timedelta(days=93)
+    created_after = cutoff.isoformat(timespec="milliseconds")
 
     for grupo in OPERATOR_GROUPS:
         query = (
             f"operatorGroup.name=='{grupo}' and "
             f"creationDate>='{created_after}'"
         )
-        incidentes.extend(fetch_all_pages(INCIDENTS_URL, {"query": query}))
+        incidentes.extend(
+            incidente
+            for incidente in fetch_all_pages(INCIDENTS_URL, {"query": query})
+            if incidente.get("creationDate")
+            and parse_datetime(incidente["creationDate"]) >= cutoff
+        )
 
     base_host = urlparse(BASE_URL).netloc
     for incidente in incidentes:
@@ -153,21 +243,7 @@ try:
 
         incidente["actions"] = fetch_all_pages(action_url)
 
-    incidentes_reduzidos = []
-    for incidente in incidentes:
-        actions = incidente["actions"]
-        if actions:
-            incidentes_reduzidos.extend(
-                {"number": incidente["number"], **flatten_record(action)}
-                for action in actions
-            )
-        else:
-            incidentes_reduzidos.append({"number": incidente["number"]})
-
-    fields = sorted({key for row in incidentes_reduzidos for key in row})
-    for row in incidentes_reduzidos:
-        for field in fields:
-            row.setdefault(field, None)
+    incidentes_reduzidos = flatten_incidents(incidentes)
 
     with OUTPUT_FILE.open("w", encoding="utf-8") as arquivo:
         json.dump(incidentes_reduzidos, arquivo, ensure_ascii=False, indent=2)
